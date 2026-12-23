@@ -1,0 +1,60 @@
+name: Publish signed CNTBC update
+on:
+  push:
+    branches: ['cntbc-upload/v*']
+    paths: ['upload/ready.json']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Staged version, for example 0.8.0'
+        type: string
+        required: true
+permissions:
+  contents: write
+concurrency:
+  group: cntbc-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check release and verify installer signature
+        env:
+          REQUESTED: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${REQUESTED:-${GITHUB_REF_NAME#cntbc-upload/v}}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          branch="cntbc-upload/v$version"
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq .object.sha)
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then test "$ref" = "$GITHUB_SHA"; fi
+          git init -q .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --depth=1 origin "$ref"
+          git show FETCH_HEAD:upload/ready.json > ready.json
+          test "$(jq -r .version ready.json)" = "$version"
+          release=$(jq -r .release ready.json)
+          [[ "$release" =~ ^[0-9]+$ ]]
+          api="repos/$GITHUB_REPOSITORY/releases/$release"
+          gh api "$api" | jq -e --arg tag "v$version" '.draft and (.tag_name==$tag) and (.prerelease==false) and (.assets|length==0)'
+          name="CNTBC-Studio-Setup-$version-x64.exe"
+          git show FETCH_HEAD:upload/signature > "$name.sig"
+          for part in $(git ls-tree --name-only FETCH_HEAD:upload | grep -E '^part-[0-9]{3}$' | sort); do
+            git show "FETCH_HEAD:upload/$part" >> "$name"
+          done
+          node - "$name" <<'NODE'
+          const crypto = require('node:crypto'), fs = require('node:fs')
+          const name = process.argv[2], key = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAw3pOM35IJ6Dkl7DaKNDKVGDccYZ15U2+N+mHaqwm0sc=\n-----END PUBLIC KEY-----\n"
+          const digest = crypto.createHash('sha256').update(fs.readFileSync(name)).digest('hex')
+          if (!crypto.verify(null, Buffer.from(name+'\n'+digest+'\n'), key, fs.readFileSync(name+'.sig'))) throw Error('Invalid CNTBC signature')
+          console.log('Verified',name,digest)
+          NODE
+          gh release upload "v$version" "$name" "$name.sig" --repo "$GITHUB_REPOSITORY"
+          for f in "$name" "$name.sig"; do
+            digest=$(sha256sum "$f" | cut -d' ' -f1)
+            gh api "$api" | jq -e --arg name "$f" --arg digest "sha256:$digest" 'any(.assets[]; .name==$name and .digest==$digest)'
+          done
+          gh api --method PATCH "$api" -F draft=false -f make_latest=true --jq .html_url
