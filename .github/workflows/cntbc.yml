@@ -31,20 +31,33 @@ jobs:
           branch="cntbc-upload/v$version"
           ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq .object.sha)
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then test "$ref" = "$GITHUB_SHA"; fi
-          git init -q .
-          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
-          git fetch --depth=1 origin "$ref"
-          git show FETCH_HEAD:upload/ready.json > ready.json
+          gh api "repos/$GITHUB_REPOSITORY/git/trees/$ref?recursive=1" > tree.json
+          get_part() {
+            local hash
+            hash=$(jq -er --arg part "upload/$1" '.tree[] | select(.path==$part and .type=="blob") | .sha' tree.json)
+            [[ "$hash" =~ ^[a-f0-9]{40}$ ]]
+            for attempt in 1 2 3; do
+              if timeout 45 gh api "repos/$GITHUB_REPOSITORY/git/blobs/$hash" -H 'Accept: application/vnd.github.raw+json' > "$1" && [[ "$(git hash-object "$1")" == "$hash" ]]; then
+                echo "Retrieved $1"
+                return 0
+              fi
+            done
+            return 1
+          }
+          get_part ready.json
           test "$(jq -r .version ready.json)" = "$version"
           release=$(jq -r .release ready.json)
           [[ "$release" =~ ^[0-9]+$ ]]
           api="repos/$GITHUB_REPOSITORY/releases/$release"
           gh api "$api" | jq -e --arg tag "v$version" '.draft and (.tag_name==$tag) and (.prerelease==false) and (.assets|length==0)'
           name="CNTBC-Studio-Setup-$version-x64.exe"
-          git show FETCH_HEAD:upload/signature > "$name.sig"
-          for part in $(git ls-tree --name-only FETCH_HEAD:upload | grep -E '^part-[0-9]{3}$' | sort); do
-            git show "FETCH_HEAD:upload/$part" >> "$name"
-          done
+          get_part signature
+          mv signature "$name.sig"
+          jq -r '.tree[].path' tree.json | grep -E '^upload/part-[0-9]{3}$' | cut -d/ -f2 | sort > parts
+          while read -r part; do
+            get_part "$part"
+            cat "$part" >> "$name"
+          done < parts
           node - "$name" <<'NODE'
           const crypto = require('node:crypto'), fs = require('node:fs')
           const name = process.argv[2], key = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAw3pOM35IJ6Dkl7DaKNDKVGDccYZ15U2+N+mHaqwm0sc=\n-----END PUBLIC KEY-----\n"
